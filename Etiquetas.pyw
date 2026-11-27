@@ -27,7 +27,7 @@ import qrcode
 from PIL import Image, ImageDraw, ImageFont, ImageTk
 
 APP = 'Etiquetas de extrusión'
-VERSION = '1.0'
+VERSION = '1.1'
 ES_WINDOWS = sys.platform == 'win32'
 SIMULAR = '--simular' in sys.argv or not ES_WINDOWS
 CARPETA_DATOS = os.path.join(os.environ.get('APPDATA') or os.path.expanduser('~'), 'EtiquetasExtrusion')
@@ -37,8 +37,8 @@ RUTA_HISTORIAL = os.path.join(CARPETA_DATOS, 'historial.json')
 CARPETA_SIMULADAS = os.path.join(CARPETA_DATOS, 'simuladas')
 PUERTO_UNICO = 47811
 MAQUINAS = {'Todas': '', 'Rodofelli': 'RODOFELLI', 'Venus': 'VENUS'}
-POR_DEFECTO = {'url': '', 'clave': '', 'maquina': '', 'impresora': 'Brother QL-700', 'ancho_mm': 62.0, 'alto_mm': 40.0,
-               'margen_mm': 2.0, 'dpi': 300, 'girar': False, 'intervalo': 5, 'iniciar_con_windows': False}
+POR_DEFECTO = {'url': '', 'clave': '', 'maquina': '', 'impresora': 'Brother QL-700', 'ancho_mm': 62.0, 'alto_mm': 100.0,
+               'margen_mm': 2.0, 'dpi': 300, 'girar': False, 'diseno': 'vertical', 'espejar': False, 'intervalo': 5, 'iniciar_con_windows': False}
 
 AZUL, AZUL_OSC, TINTA, TINTA_2, FONDO, BLANCO, LINEA = '#0F6FDE', '#0B5DBD', '#2B2D35', '#676B7A', '#F3F5F9', '#FFFFFF', '#E1E5EC'
 VERDE, ROJO, NARANJA, GRIS = '#0E8A5A', '#D23A52', '#C77700', '#8A8F9C'
@@ -50,7 +50,10 @@ def cargar_config():
     cfg = dict(POR_DEFECTO)
     try:
         with open(RUTA_CONFIG, encoding='utf-8') as f:
-            cfg.update(json.load(f))
+            guardada = json.load(f)
+        if 'diseno' not in guardada:  # configuración de la versión 1.0: pasa al diseño vertical
+            guardada['diseno'], guardada['alto_mm'] = 'vertical', 100.0
+        cfg.update(guardada)
     except (OSError, ValueError):
         pass
     return cfg
@@ -152,7 +155,49 @@ def recortar(draw, texto, ancho_max, f):
     return texto + '…'
 
 
+def datos_filas(et):
+    peso = et.get('Peso neto (kg)', '')
+    try:
+        peso = f'{float(peso):.2f} kg'.replace('.', ',')
+    except (TypeError, ValueError):
+        peso = f'{peso} kg'
+    return [('Partida', et.get('N° de Partida', '')), ('Cliente', et.get('Cliente', '')), ('Medidas', et.get('Medidas', '')),
+            ('Peso neto', peso), ('Bobina', et.get('Bobina', '')), ('Operario', str(et.get('Operador', '')).capitalize()),
+            ('Fecha', et.get('Fecha y hora del pedido', ''))]
+
+
+def hacer_qr(lote, lado):
+    q = qrcode.QRCode(error_correction=qrcode.constants.ERROR_CORRECT_M, border=0)
+    q.add_data(lote)
+    q.make(fit=True)
+    qr = q.make_image(fill_color='black', back_color='white').convert('L')
+    return qr.resize((lado, lado), Image.NEAREST)
+
+
 def dibujar_etiqueta(et, cfg):
+    img = dibujar_vertical(et, cfg) if cfg.get('diseno', 'vertical') == 'vertical' else dibujar_horizontal(et, cfg)
+    img = img.convert('1', dither=Image.NONE)
+    if cfg.get('girar'):
+        img = img.rotate(90, expand=True)
+    if cfg.get('espejar'):
+        img = img.transpose(Image.FLIP_LEFT_RIGHT)
+    return img
+
+
+def dibujar_vertical(et, cfg):
+    """El mismo diseño de siempre, pero a lo largo de la cinta y más grande.
+
+    Se dibuja la etiqueta horizontal ocupando todo el largo (alto_mm) por todo el ancho de la cinta
+    (ancho_mm), con las mismas proporciones que la de 62 x 40 mm, y después se gira 90°.
+    """
+    escala = cfg['ancho_mm'] / 40.0  # la de antes medía 40 mm de alto
+    base = dict(cfg, dpi=cfg['dpi'] * escala, margen_mm=cfg['margen_mm'],
+                ancho_mm=cfg['alto_mm'] / escala, alto_mm=40.0)
+    base['margen_mm'] = cfg['margen_mm'] / escala
+    return dibujar_horizontal(et, base).rotate(90, expand=True)
+
+
+def dibujar_horizontal(et, cfg):
     mm = cfg['dpi'] / 25.4
     W, H = round(cfg['ancho_mm'] * mm), round(cfg['alto_mm'] * mm)
     m = round(cfg['margen_mm'] * mm)
@@ -199,8 +244,7 @@ def dibujar_etiqueta(et, cfg):
         d.text((m, y), etq, font=f_et, fill=0)
         d.text((m + col, y), recortar(d, val, ancho_txt - col, f_val), font=f_val, fill=0)
         y += paso
-    img = img.convert('1', dither=Image.NONE)
-    return img.rotate(90, expand=True) if cfg['girar'] else img
+    return img
 
 
 # ---------- impresión ----------
@@ -222,8 +266,14 @@ def imprimir(img, cfg, titulo):
     import win32ui
     from PIL import ImageWin
     nombre = cfg['impresora'] or win32print.GetDefaultPrinter()
-    dc = win32ui.CreateDC()
-    dc.CreatePrinterDC(nombre)
+    dc = None
+    try:
+        dc = dc_con_tamano(nombre, cfg)
+    except Exception as e:
+        escribir_registro(f'No se pudo fijar el tamaño de papel ({e}); se usa el del driver')
+    if dc is None:
+        dc = win32ui.CreateDC()
+        dc.CreatePrinterDC(nombre)
     try:
         ancho_pag, alto_pag = dc.GetDeviceCaps(8), dc.GetDeviceCaps(10)
         esc = min(ancho_pag / img.width, alto_pag / img.height)
@@ -236,6 +286,29 @@ def imprimir(img, cfg, titulo):
         dc.EndDoc()
     finally:
         dc.DeleteDC()
+
+
+def dc_con_tamano(nombre, cfg):
+    """Abre la impresora pidiéndole al driver un papel del largo de la etiqueta (rollo continuo de 62 mm)."""
+    import win32con
+    import win32gui
+    import win32print
+    import win32ui
+    h = win32print.OpenPrinter(nombre)
+    try:
+        dm = win32print.GetPrinter(h, 2)['pDevMode']
+        ancho, alto = cfg['ancho_mm'], cfg['alto_mm']
+        if cfg.get('girar'):
+            ancho, alto = alto, ancho
+        dm.Orientation = win32con.DMORIENT_PORTRAIT
+        dm.PaperWidth = int(round(ancho * 10))
+        dm.PaperLength = int(round(alto * 10))
+        dm.Fields |= win32con.DM_ORIENTATION | win32con.DM_PAPERWIDTH | win32con.DM_PAPERLENGTH
+        win32print.DocumentProperties(0, h, nombre, dm, dm, win32con.DM_IN_BUFFER | win32con.DM_OUT_BUFFER)
+    finally:
+        win32print.ClosePrinter(h)
+    hdc = win32gui.CreateDC('WINSPOOL', nombre, dm)
+    return win32ui.CreateDCFromHandle(hdc)
 
 
 def etiqueta_prueba():
@@ -599,7 +672,9 @@ class Configuracion(tk.Toplevel):
             'maquina': tk.StringVar(value=next((k for k, v in MAQUINAS.items() if v == c['maquina']), 'Todas')),
             'impresora': tk.StringVar(value=c['impresora']), 'ancho_mm': tk.StringVar(value=f'{c["ancho_mm"]:g}'),
             'alto_mm': tk.StringVar(value=f'{c["alto_mm"]:g}'), 'intervalo': tk.StringVar(value=str(c['intervalo'])),
-            'girar': tk.BooleanVar(value=c['girar']), 'iniciar_con_windows': tk.BooleanVar(value=c['iniciar_con_windows'])}
+            'girar': tk.BooleanVar(value=c['girar']), 'espejar': tk.BooleanVar(value=c.get('espejar', False)),
+            'diseno': tk.StringVar(value='Vertical (más grande)' if c.get('diseno', 'vertical') == 'vertical' else 'Horizontal'),
+            'iniciar_con_windows': tk.BooleanVar(value=c['iniciar_con_windows'])}
         f = ttk.Frame(self, style='Card.TFrame', padding=22)
         f.pack(fill='both', expand=True)
         f.columnconfigure(1, weight=1)
@@ -628,8 +703,13 @@ class Configuracion(tk.Toplevel):
         ttk.Entry(tam, textvariable=self.v['alto_mm'], width=6).pack(side='left')
         ttk.Label(tam, text='  mm (ancho × alto)', style='Muted.TLabel').pack(side='left')
         campo('Tamaño de etiqueta', tam)
+        dis = ttk.Combobox(f, textvariable=self.v['diseno'], values=['Vertical (más grande)', 'Horizontal'], state='readonly')
+        dis.bind('<<ComboboxSelected>>', lambda e: self.v['alto_mm'].set('100' if self.v['diseno'].get().startswith('Vertical') else '40'))
+        campo('Diseño', dis, 'Vertical: la misma etiqueta girada, a lo largo de la cinta')
         campo('Revisar cada', ttk.Spinbox(f, textvariable=self.v['intervalo'], from_=2, to=60, width=6), 'Segundos entre cada revisión de la cola')
         ttk.Checkbutton(f, text='Girar la etiqueta 90° (si sale de costado)', variable=self.v['girar']).grid(row=fila[0], column=1, columnspan=2, sticky='w', pady=(8, 2))
+        fila[0] += 1
+        ttk.Checkbutton(f, text='Corregir etiqueta espejada (mejor: sacar "espejo" en el driver)', variable=self.v['espejar']).grid(row=fila[0], column=1, columnspan=2, sticky='w', pady=2)
         fila[0] += 1
         ttk.Checkbutton(f, text='Abrir el programa al iniciar Windows', variable=self.v['iniciar_con_windows']).grid(row=fila[0], column=1, columnspan=2, sticky='w', pady=2)
         fila[0] += 1
@@ -658,6 +738,7 @@ class Configuracion(tk.Toplevel):
         return {'url': self.v['url'].get().strip(), 'clave': self.v['clave'].get().strip(),
                 'maquina': MAQUINAS[self.v['maquina'].get()], 'impresora': self.v['impresora'].get().strip(),
                 'ancho_mm': ancho, 'alto_mm': alto, 'intervalo': max(2, intervalo), 'girar': self.v['girar'].get(),
+                'espejar': self.v['espejar'].get(), 'diseno': 'vertical' if self.v['diseno'].get().startswith('Vertical') else 'horizontal',
                 'iniciar_con_windows': self.v['iniciar_con_windows'].get()}
 
     def probar(self):
